@@ -22,6 +22,7 @@ import { StudentRecommendationsView } from './views/student/StudentRecommendatio
 import { StudentPredictionView } from './views/student/StudentPredictionView';
 import { StudentProfileView } from './views/student/StudentProfileView';
 import { StudentSettingsView } from './views/student/StudentSettingsView';
+import { StudentQuizView } from './views/student/StudentQuizView';
 
 // Teacher Views
 import { TeacherDashboard } from './views/teacher/TeacherDashboard';
@@ -30,6 +31,7 @@ import { TeacherAnalyticsView } from './views/teacher/TeacherAnalyticsView';
 import { TeacherPredictionView } from './views/teacher/TeacherPredictionView';
 import { TeacherProfileView } from './views/teacher/TeacherProfileView';
 import { TeacherSettingsView } from './views/teacher/TeacherSettingsView';
+import { TeacherAssessmentsView } from './views/teacher/TeacherAssessmentsView';
 
 // Admin Views
 import { AdminDashboard } from './views/admin/AdminDashboard';
@@ -42,6 +44,7 @@ import { AdminPredictionView } from './views/admin/AdminPredictionView';
 import { AdminProfileView } from './views/admin/AdminProfileView';
 import { AdminSettingsView } from './views/admin/AdminSettingsView';
 import { AdminSubscriptionView } from './views/admin/AdminSubscriptionView';
+import { AdminKnowledgeBaseView } from './views/admin/AdminKnowledgeBaseView';
 
 // Helper to map pathname to authenticated dashboard tab
 function getTabFromPath(pathname: string, role: string): string {
@@ -56,6 +59,7 @@ function getTabFromPath(pathname: string, role: string): string {
     if (clean === 'performance' || clean === 'my-performance') return 'my-performance';
     if (clean === 'recommendations' || clean === 'ai-recommendations') return 'ai-recommendations';
     if (clean === 'prediction' || clean === 'predictions' || clean === 'ai-prediction') return 'ai-prediction';
+    if (clean === 'quizzes' || clean === 'quiz') return 'quizzes';
     if (clean === 'profile') return 'profile';
     if (clean === 'settings') return 'settings';
   }
@@ -65,6 +69,8 @@ function getTabFromPath(pathname: string, role: string): string {
     if (clean === 'students') return 'students';
     if (clean === 'analytics' || clean === 'performance-analytics') return 'performance-analytics';
     if (clean === 'prediction' || clean === 'predictions' || clean === 'ai-prediction') return 'ai-prediction';
+    if (clean === 'assessments' || clean === 'quizzes') return 'assessments';
+    if (clean === 'knowledge-base' || clean === 'kb' || clean === 'documents') return 'knowledge-base';
     if (clean === 'profile') return 'profile';
     if (clean === 'settings') return 'settings';
   }
@@ -78,6 +84,7 @@ function getTabFromPath(pathname: string, role: string): string {
     if (clean === 'analytics' || clean === 'institution-analytics') return 'institution-analytics';
     if (clean === 'prediction' || clean === 'predictions' || clean === 'ai-prediction') return 'ai-prediction';
     if (clean === 'subscription' || clean === 'subscriptions' || clean === 'billing') return 'subscription';
+    if (clean === 'knowledge-base' || clean === 'kb' || clean === 'documents') return 'knowledge-base';
     if (clean === 'profile') return 'profile';
     if (clean === 'settings') return 'settings';
   }
@@ -146,6 +153,8 @@ const MainLayout: React.FC = () => {
         case 'predictions':
         case 'ai-prediction':
           return <StudentPredictionView />;
+        case 'quizzes':
+          return <StudentQuizView />;
         case 'profile':
           return <StudentProfileView />;
         case 'settings':
@@ -177,6 +186,10 @@ const MainLayout: React.FC = () => {
         case 'predictions':
         case 'ai-prediction':
           return <TeacherPredictionView />;
+        case 'assessments':
+          return <TeacherAssessmentsView />;
+        case 'knowledge-base':
+          return <AdminKnowledgeBaseView />;
         case 'profile':
           return <TeacherProfileView />;
         case 'settings':
@@ -219,6 +232,8 @@ const MainLayout: React.FC = () => {
         case 'subscriptions':
         case 'billing':
           return <AdminSubscriptionView onNavigate={handleNavigate} />;
+        case 'knowledge-base':
+          return <AdminKnowledgeBaseView />;
         case 'profile':
           return <AdminProfileView />;
         case 'settings':
