@@ -46,6 +46,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         { id: 'my-performance', label: 'My Performance', icon: BarChart3 },
         { id: 'ai-recommendations', label: 'AI Recommendations', icon: Sparkles },
         { id: 'ai-prediction', label: 'AI Prediction', icon: BrainCircuit },
+        { id: 'ai-tutor', label: 'AI Tutor & Voice', icon: Sparkles },
         { id: 'quizzes', label: 'Quizzes & Tests', icon: Award },
         { id: 'profile', label: 'Profile', icon: User },
         { id: 'settings', label: 'Settings', icon: Settings },

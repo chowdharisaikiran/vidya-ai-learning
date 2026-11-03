@@ -768,4 +768,206 @@ export async function bulkCreateFacultyAssignments(assignments: { staff_id: stri
   }
 }
 
+export interface GroundTruthOutcomeRow {
+  outcome_id: number;
+  student_id: number;
+  institution_id: string;
+  subject_id: string | null;
+  examination_date: string;
+  actual_marks: number;
+  outcome_label: string;
+  source: string;
+  verification_status: string;
+  created_at: string;
+}
+
+export interface ModelEvaluationMetricsResult {
+  isEvaluated: boolean;
+  totalPredictions: number;
+  matchedRecordsCount: number;
+  truePositives: number;
+  trueNegatives: number;
+  falsePositives: number;
+  falseNegatives: number;
+  accuracy: number | null;
+  precision: number | null;
+  recall: number | null;
+  f1Score: number | null;
+  evaluationDate: string;
+  modelVersion: string;
+  message: string;
+}
+
+export interface GroundTruthDiagnosisReport {
+  supabaseUrl: string;
+  projectRef: string;
+  tableExists: boolean;
+  schemaCacheError: string | null;
+  migrationFileApplied: boolean;
+  migrationFileName: string;
+  rlsEnabled: boolean;
+  schemaCacheReloaded: boolean;
+  selectOperational: boolean;
+  insertOperational: boolean;
+  diagnosisStatus: string;
+  recommendations: string[];
+}
+
+export async function diagnoseGroundTruthDatabase(authToken?: string): Promise<{ success: boolean; report?: GroundTruthDiagnosisReport; error?: string }> {
+  const token = await getActiveAuthToken(authToken);
+  try {
+    const headers: Record<string, string> = {};
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+    const res = await fetch(apiUrl('/api/admin/ground-truth/diagnose'), { headers });
+    const parsed = await parseApiResponse<{ success: boolean; report?: GroundTruthDiagnosisReport }>(res, '/api/admin/ground-truth/diagnose');
+    if (parsed.ok && parsed.data) {
+      return { success: parsed.data.success, report: parsed.data.report };
+    }
+    return { success: false, error: parsed.error || 'Failed to diagnose database.' };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error diagnosing database.' };
+  }
+}
+
+export async function fetchGroundTruthOutcomes(authToken?: string): Promise<{ outcomes: GroundTruthOutcomeRow[]; error: string | null }> {
+  const token = await getActiveAuthToken(authToken);
+  try {
+    const headers: Record<string, string> = {};
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+    const res = await fetch(apiUrl('/api/admin/ground-truth'), { headers });
+    const parsed = await parseApiResponse<{ outcomes: GroundTruthOutcomeRow[] }>(res, '/api/admin/ground-truth');
+    if (parsed.ok && parsed.data) {
+      return { outcomes: parsed.data.outcomes || [], error: null };
+    }
+    return { outcomes: [], error: parsed.error || 'Failed to fetch ground truth outcomes.' };
+  } catch (err: any) {
+    return { outcomes: [], error: err?.message || 'Network error fetching ground truth outcomes.' };
+  }
+}
+
+export async function createGroundTruthOutcome(
+  payload: { student_id: number; subject_id?: string; examination_date: string; actual_marks: number; outcome_label: string; source?: string; verification_status?: string },
+  authToken?: string
+): Promise<{ success: boolean; outcome?: GroundTruthOutcomeRow; error?: string }> {
+  const token = await getActiveAuthToken(authToken);
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+    const res = await fetch(apiUrl('/api/admin/ground-truth'), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+    const parsed = await parseApiResponse<{ success: boolean; outcome?: GroundTruthOutcomeRow }>(res, 'POST /api/admin/ground-truth');
+    if (parsed.ok && parsed.data?.success) {
+      return { success: true, outcome: parsed.data.outcome };
+    }
+    return { success: false, error: parsed.error || 'Failed to create ground truth record.' };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error creating ground truth record.' };
+  }
+}
+
+export async function deleteGroundTruthOutcome(outcomeId: number, authToken?: string): Promise<{ success: boolean; error?: string }> {
+  const token = await getActiveAuthToken(authToken);
+  try {
+    const headers: Record<string, string> = {};
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+    const res = await fetch(apiUrl(`/api/admin/ground-truth/${outcomeId}`), { method: 'DELETE', headers });
+    const parsed = await parseApiResponse<{ success: boolean }>(res, 'DELETE /api/admin/ground-truth/:id');
+    if (parsed.ok && parsed.data?.success) {
+      return { success: true };
+    }
+    return { success: false, error: parsed.error || 'Failed to delete ground truth record.' };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error deleting ground truth record.' };
+  }
+}
+
+export async function fetchModelEvaluationMetrics(authToken?: string): Promise<ModelEvaluationMetricsResult | null> {
+  const token = await getActiveAuthToken(authToken);
+  try {
+    const headers: Record<string, string> = {};
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+    const res = await fetch(apiUrl('/api/admin/model-evaluation-metrics'), { headers });
+    const parsed = await parseApiResponse<ModelEvaluationMetricsResult>(res, '/api/admin/model-evaluation-metrics');
+    if (parsed.ok && parsed.data) {
+      return parsed.data;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export interface BulkValidationResult {
+  success: boolean;
+  totalRows: number;
+  totalValid: number;
+  totalInvalid: number;
+  classesRepresented: boolean;
+  validRows: any[];
+  invalidRows: { rowNumber: number; raw: any; errors: string[] }[];
+  error?: string;
+}
+
+export async function validateGroundTruthBulk(rows: any[], authToken?: string): Promise<BulkValidationResult> {
+  const token = await getActiveAuthToken(authToken);
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+    const res = await fetch(apiUrl('/api/admin/ground-truth/bulk-validate'), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ rows }),
+    });
+    const parsed = await parseApiResponse<BulkValidationResult>(res, 'POST /api/admin/ground-truth/bulk-validate');
+    if (parsed.ok && parsed.data) {
+      return parsed.data;
+    }
+    return {
+      success: false,
+      totalRows: rows.length,
+      totalValid: 0,
+      totalInvalid: rows.length,
+      classesRepresented: false,
+      validRows: [],
+      invalidRows: [],
+      error: parsed.error || 'Failed to validate ground-truth rows.',
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      totalRows: rows.length,
+      totalValid: 0,
+      totalInvalid: rows.length,
+      classesRepresented: false,
+      validRows: [],
+      invalidRows: [],
+      error: err?.message || 'Network error validating ground-truth rows.',
+    };
+  }
+}
+
+export async function importGroundTruthBulk(rows: any[], authToken?: string): Promise<{ success: boolean; importedCount?: number; message?: string; error?: string }> {
+  const token = await getActiveAuthToken(authToken);
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+    const res = await fetch(apiUrl('/api/admin/ground-truth/bulk-import'), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ rows }),
+    });
+    const parsed = await parseApiResponse<{ success: boolean; importedCount: number; message: string }>(res, 'POST /api/admin/ground-truth/bulk-import');
+    if (parsed.ok && parsed.data?.success) {
+      return { success: true, importedCount: parsed.data.importedCount, message: parsed.data.message };
+    }
+    return { success: false, error: parsed.error || 'Failed to import ground-truth rows.' };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error importing ground-truth rows.' };
+  }
+}
+
+
 

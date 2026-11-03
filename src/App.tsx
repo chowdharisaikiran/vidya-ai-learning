@@ -23,6 +23,7 @@ import { StudentPredictionView } from './views/student/StudentPredictionView';
 import { StudentProfileView } from './views/student/StudentProfileView';
 import { StudentSettingsView } from './views/student/StudentSettingsView';
 import { StudentQuizView } from './views/student/StudentQuizView';
+import { VidyaAiTutor } from './components/VidyaAiTutor';
 
 // Teacher Views
 import { TeacherDashboard } from './views/teacher/TeacherDashboard';
@@ -59,6 +60,7 @@ function getTabFromPath(pathname: string, role: string): string {
     if (clean === 'performance' || clean === 'my-performance') return 'my-performance';
     if (clean === 'recommendations' || clean === 'ai-recommendations') return 'ai-recommendations';
     if (clean === 'prediction' || clean === 'predictions' || clean === 'ai-prediction') return 'ai-prediction';
+    if (clean === 'ai-tutor' || clean === 'tutor' || clean === 'voice') return 'ai-tutor';
     if (clean === 'quizzes' || clean === 'quiz') return 'quizzes';
     if (clean === 'profile') return 'profile';
     if (clean === 'settings') return 'settings';
@@ -153,6 +155,8 @@ const MainLayout: React.FC = () => {
         case 'predictions':
         case 'ai-prediction':
           return <StudentPredictionView />;
+        case 'ai-tutor':
+          return <VidyaAiTutor />;
         case 'quizzes':
           return <StudentQuizView />;
         case 'profile':

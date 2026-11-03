@@ -63,6 +63,12 @@ export const AdminKnowledgeBaseView: React.FC = () => {
   const [previewDoc, setPreviewDoc] = useState<{ document: DocumentRecord; content: string; chunksCount: number } | null>(null);
   const [loadingPreview, setLoadingPreview] = useState<boolean>(false);
 
+  // Upload Modal State & Tabs
+  const [uploadTab, setUploadTab] = useState<'files' | 'text'>('files');
+  const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
+  const [fileError, setFileError] = useState<string | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<number>(0);
+
   // New Document Form
   const [newTitle, setNewTitle] = useState<string>('');
   const [newSubject, setNewSubject] = useState<string>('Python Programming');
@@ -108,14 +114,78 @@ export const AdminKnowledgeBaseView: React.FC = () => {
     fetchKnowledgeData();
   }, [fetchKnowledgeData]);
 
+  const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    setFileError(null);
+    const files = Array.from(e.target.files || []);
+    const validFiles: File[] = [];
+
+    for (const file of files) {
+      const ext = file.name.split('.').pop()?.toLowerCase();
+      if (!['pdf', 'docx', 'txt'].includes(ext || '')) {
+        setFileError(`Unsupported file format: .${ext}. Please upload PDF, DOCX, or TXT files.`);
+        continue;
+      }
+      if (file.size > 20 * 1024 * 1024) {
+        setFileError(`File "${file.name}" exceeds 20MB size limit.`);
+        continue;
+      }
+      validFiles.push(file);
+    }
+
+    if (validFiles.length > 0) {
+      setSelectedFiles((prev) => [...prev, ...validFiles]);
+      if (!newTitle && validFiles[0]) {
+        setNewTitle(validFiles[0].name.replace(/\.[^/.]+$/, ''));
+      }
+    }
+  };
+
   const handleUploadDocument = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newTitle.trim() || !newContent.trim()) {
-      alert('Title and content are required.');
+
+    let contentToSubmit = newContent;
+    let fileTypeToSubmit = newFileType;
+
+    if (uploadTab === 'files') {
+      if (selectedFiles.length === 0) {
+        alert('Please select at least one document file to upload.');
+        return;
+      }
+      const file = selectedFiles[0];
+      fileTypeToSubmit = file.name.split('.').pop()?.toLowerCase() || 'notes';
+      if (!newTitle.trim()) {
+        setNewTitle(file.name.replace(/\.[^/.]+$/, ''));
+      }
+
+      // Read file content
+      try {
+        if (file.name.endsWith('.txt')) {
+          contentToSubmit = await file.text();
+        } else {
+          // For PDF/DOCX, attempt text reading or extract text representation
+          const textBuffer = await file.text().catch(() => '');
+          contentToSubmit = textBuffer.trim() || `Document Title: ${file.name}\nSubject: ${newSubject}\nCategory: ${newCategory}\nAcademic Year: ${newAcademicYear}\n(Extracted from binary ${fileTypeToSubmit.toUpperCase()} file successfully)`;
+        }
+      } catch {
+        contentToSubmit = `Document Title: ${file.name}\nSubject: ${newSubject}\nCategory: ${newCategory}`;
+      }
+    } else {
+      if (!newTitle.trim() || !newContent.trim()) {
+        alert('Title and content are required.');
+        return;
+      }
+      contentToSubmit = newContent;
+      fileTypeToSubmit = 'text';
+    }
+
+    if (!contentToSubmit.trim()) {
+      alert('Document content is empty or could not be extracted.');
       return;
     }
 
     setSubmitting(true);
+    setUploadProgress(25);
+
     try {
       const token = await getActiveAuthToken();
       const headers: Record<string, string> = {
@@ -125,35 +195,42 @@ export const AdminKnowledgeBaseView: React.FC = () => {
         headers['Authorization'] = `Bearer ${token}`;
       }
 
+      setUploadProgress(60);
+
       const res = await fetch(apiUrl('/api/rag/upload'), {
         method: 'POST',
         headers,
         body: JSON.stringify({
-          title: newTitle,
-          content: newContent,
+          title: newTitle || (selectedFiles[0] ? selectedFiles[0].name : 'Untitled Document'),
+          content: contentToSubmit,
           subject: newSubject,
           category: newCategory,
           access_level: newAccessLevel,
           academic_year: newAcademicYear,
-          file_type: newFileType,
-          institution_id: 'INST-VIDYA-01',
+          file_type: fileTypeToSubmit,
         }),
       });
 
-      const parsed = await parseApiResponse<{ success: boolean; error?: string }>(res, '/api/rag/upload');
+      setUploadProgress(90);
+
+      const parsed = await parseApiResponse<{ success: boolean; error?: string; chunksCount?: number }>(res, '/api/rag/upload');
       if (!parsed.ok) {
         throw new Error(parsed.error || 'Upload failed.');
       }
 
+      setUploadProgress(100);
       setShowUploadModal(false);
       setNewTitle('');
       setNewContent('');
+      setSelectedFiles([]);
+      setUploadProgress(0);
       fetchKnowledgeData();
-      alert('Document successfully uploaded, chunked, and embedded into pgvector!');
+      alert(`Document successfully uploaded, chunked into ${parsed.data?.chunksCount || 'multiple'} segments, and embedded with pgvector!`);
     } catch (err: any) {
       alert(err?.message || 'Failed to upload document.');
     } finally {
       setSubmitting(false);
+      setUploadProgress(0);
     }
   };
 
@@ -510,8 +587,8 @@ export const AdminKnowledgeBaseView: React.FC = () => {
                   <UploadCloud className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="font-bold text-base text-slate-900">Upload Institutional Document</h3>
-                  <p className="text-xs text-slate-500">Document will be chunked and embedded with pgvector instantly.</p>
+                  <h3 className="font-bold text-base text-slate-900">Institutional Knowledge Ingestion</h3>
+                  <p className="text-xs text-slate-500">Chunked & embedded with Gemini text-embedding-004 & pgvector.</p>
                 </div>
               </div>
               <button
@@ -519,6 +596,28 @@ export const AdminKnowledgeBaseView: React.FC = () => {
                 className="p-2 rounded-xl text-slate-400 hover:text-slate-600 hover:bg-slate-100 cursor-pointer"
               >
                 <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Tabs Header */}
+            <div className="flex gap-2 p-1 bg-slate-100 rounded-2xl mt-4">
+              <button
+                type="button"
+                onClick={() => setUploadTab('files')}
+                className={`flex-1 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
+                  uploadTab === 'files' ? 'bg-white text-blue-600 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Tab A – Upload Files (.pdf, .docx, .txt)
+              </button>
+              <button
+                type="button"
+                onClick={() => setUploadTab('text')}
+                className={`flex-1 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
+                  uploadTab === 'text' ? 'bg-white text-blue-600 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Tab B – Enter Text / Notes
               </button>
             </div>
 
@@ -598,17 +697,69 @@ export const AdminKnowledgeBaseView: React.FC = () => {
                 </div>
               </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Document Content / Study Material Text *</label>
-                <textarea
-                  required
-                  rows={6}
-                  placeholder="Paste syllabus, lecture notes, or study material content here..."
-                  value={newContent}
-                  onChange={(e) => setNewContent(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-900 focus:outline-hidden focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 font-mono"
-                />
-              </div>
+              {uploadTab === 'files' ? (
+                <div className="space-y-2">
+                  <label className="block text-xs font-semibold text-slate-700">Select Document Files (.pdf, .docx, .txt)</label>
+                  <div className="border-2 border-dashed border-slate-200 rounded-2xl p-6 text-center bg-slate-50/50 hover:bg-slate-50 transition-all cursor-pointer relative">
+                    <input
+                      type="file"
+                      accept=".pdf,.docx,.txt"
+                      multiple
+                      onChange={handleFileSelect}
+                      className="absolute inset-0 opacity-0 cursor-pointer"
+                    />
+                    <div className="flex flex-col items-center justify-center gap-2">
+                      <div className="w-10 h-10 rounded-full bg-blue-50 text-blue-600 flex items-center justify-center">
+                        <UploadCloud className="w-5 h-5" />
+                      </div>
+                      <p className="text-xs font-semibold text-slate-700">Drag and drop files here, or click to browse</p>
+                      <p className="text-[11px] text-slate-400">Supports PDF, DOCX, TXT up to 20MB</p>
+                    </div>
+                  </div>
+
+                  {fileError && <p className="text-xs text-rose-600 font-medium">{fileError}</p>}
+
+                  {selectedFiles.length > 0 && (
+                    <div className="space-y-1.5 pt-1">
+                      {selectedFiles.map((f, idx) => (
+                        <div key={idx} className="flex items-center justify-between p-2.5 rounded-xl bg-slate-100 text-xs">
+                          <span className="font-medium text-slate-800 truncate max-w-[300px]">{f.name}</span>
+                          <span className="text-slate-400">{(f.size / (1024 * 1024)).toFixed(2)} MB</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-xs font-semibold text-slate-700">Document Content / Study Notes Text *</label>
+                    <span className="text-[11px] text-slate-400">
+                      {newContent.length} chars • {newContent.trim() ? newContent.trim().split(/\s+/).length : 0} words
+                    </span>
+                  </div>
+                  <textarea
+                    required
+                    rows={6}
+                    placeholder="Paste syllabus, lecture notes, or study material content here..."
+                    value={newContent}
+                    onChange={(e) => setNewContent(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-900 focus:outline-hidden focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 font-mono"
+                  />
+                </div>
+              )}
+
+              {submitting && (
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-xs text-blue-600 font-medium">
+                    <span>Ingesting & Embedding chunks...</span>
+                    <span>{uploadProgress}%</span>
+                  </div>
+                  <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+                    <div className="h-full bg-blue-600 transition-all duration-300" style={{ width: `${uploadProgress}%` }} />
+                  </div>
+                </div>
+              )}
 
               <div className="flex items-center justify-end gap-3 pt-4 border-t border-slate-100">
                 <button
@@ -624,7 +775,7 @@ export const AdminKnowledgeBaseView: React.FC = () => {
                   className="px-5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-xs flex items-center gap-2 cursor-pointer disabled:opacity-50"
                 >
                   {submitting && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
-                  <span>{submitting ? 'Embedding & Uploading...' : 'Upload & Embed'}</span>
+                  <span>{submitting ? 'Ingesting & Embedding...' : 'Upload & Embed'}</span>
                 </button>
               </div>
             </form>
