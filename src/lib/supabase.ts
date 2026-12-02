@@ -354,7 +354,6 @@ export async function getActiveAuthToken(explicitToken?: string | null): Promise
           if (refreshedToken) {
             return refreshedToken;
           }
-          // If refresh failed and token is already expired, do not return stale token
           if (expiresAt <= nowSec) {
             return null;
           }
@@ -365,5 +364,26 @@ export async function getActiveAuthToken(explicitToken?: string | null): Promise
   } catch (err) {
     // ignore
   }
+
+  // Fallback: check localStorage for Supabase auth token
+  if (typeof window !== 'undefined') {
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key && key.startsWith('sb-') && key.endsWith('-auth-token')) {
+          const raw = localStorage.getItem(key);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed?.access_token) {
+              return parsed.access_token;
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   return null;
 }

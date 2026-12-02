@@ -27,12 +27,13 @@ export function getCleanApiBaseUrl(): string {
   // Strip leading and trailing quotes (e.g. "\"https://api.vidya.edu\"" -> "https://api.vidya.edu")
   const stripped = raw.replace(/^["']+|["']+$/g, '').trim().replace(/\/$/, '');
 
-  // Ignore empty or dummy documentation/example placeholders from .env.example
+  // Ignore empty, dummy placeholders, or RAG backend URLs (which should not be used for Express API base URL)
   if (
     !stripped ||
     stripped.includes('api.vidya.edu') ||
     stripped.includes('example.com') ||
     stripped.includes('YOUR_API_URL') ||
+    stripped.includes('onrender.com') ||
     stripped.toLowerCase() === 'undefined' ||
     stripped.toLowerCase() === 'null'
   ) {
