@@ -14,6 +14,14 @@ import {
   isNoRecordsRagResponse,
   buildGeneralGuidanceRagQuestion,
 } from './src/utils/ragIntentUtils.ts';
+import {
+  isOwnStudentPerformanceQuery,
+  parseStudentMetricsFromRagResponse,
+  mergeStudentPerformanceRecords,
+  buildStudentPerformanceInterpretation,
+  STUDENT_RAG_METRICS_RETRIEVAL_PROMPT,
+  type StudentPerformanceRecord,
+} from './src/utils/studentPerformanceInterpreter.ts';
 import type { StudentData, TeacherData, UserAccount, SubjectScore } from './src/types/index.ts';
 
 dotenv.config();
@@ -5573,6 +5581,120 @@ export async function resolveAuthorizedRagContext(
   };
 }
 
+async function fetchAuthorizedStudentPerformanceRecord(
+  studentId: number,
+  bearerToken?: string | null
+): Promise<Partial<StudentPerformanceRecord> | null> {
+  const { url, anonKey } = getCleanSupabaseConfig();
+  const numId = Number(studentId);
+  if (!Number.isInteger(numId) || numId <= 0) return null;
+  const strId = String(numId);
+
+  // Prefer user-scoped Supabase client with verified JWT (enforces RLS natively)
+  let dbClient =
+    bearerToken && url && anonKey
+      ? createClient(url, anonKey, {
+          auth: { persistSession: false, autoRefreshToken: false },
+          global: { headers: { Authorization: `Bearer ${bearerToken}` } },
+        })
+      : getSupabaseAdminClient();
+
+  if (!dbClient) return null;
+
+  const queryWithClient = async (client: any) => {
+    const [studentRes, perfRes, attRes, learningRes, predRes, recomRes] = await Promise.all([
+      client.from('students').select('student_id, name, weak_subject, risk_level').eq('student_id', numId).maybeSingle(),
+      client
+        .from('academic_performance')
+        .select('student_id, quiz_average, quiz1_marks, quiz2_marks, quiz3_marks, midterm_marks, final_marks, previous_gpa')
+        .eq('student_id', numId)
+        .maybeSingle(),
+      client
+        .from('student_attendance')
+        .select('student_id, attendance_percentage, lectures_attended, total_lectures, lab_attendance_percentage, labs_attended, total_lab_sessions')
+        .eq('student_id', numId)
+        .maybeSingle(),
+      client
+        .from('learning_profile')
+        .select('student_id, study_hours_per_day, self_practice_hours, sleep_hours, learning_style, motivation_level')
+        .in('student_id', [strId, numId])
+        .maybeSingle(),
+      client
+        .from('predictions')
+        .select('student_id, predicted_final_score, academic_risk, prediction_date')
+        .in('student_id', [strId, numId]),
+      client
+        .from('recommendations')
+        .select('student_id, focus_area, recommended_action, priority, reason')
+        .in('student_id', [strId, numId]),
+    ]);
+
+    const stu: any = studentRes.data;
+    const perf: any = perfRes.data;
+    const att: any = attRes.data;
+    const learn: any = learningRes.data;
+    const preds: any[] = Array.isArray(predRes.data) ? predRes.data : [];
+    const recoms: any[] = Array.isArray(recomRes.data) ? recomRes.data : [];
+
+    if (!stu && !perf && !att && !learn && preds.length === 0 && recoms.length === 0) {
+      return null;
+    }
+
+    preds.sort((a, b) => {
+      if (a.prediction_date && b.prediction_date) {
+        return new Date(b.prediction_date).getTime() - new Date(a.prediction_date).getTime();
+      }
+      return 0;
+    });
+    const latestPred = preds[0] || null;
+
+    return {
+      studentId: numId,
+      name: stu?.name ?? null,
+      quizAverage: perf?.quiz_average ?? null,
+      quiz1Marks: perf?.quiz1_marks ?? null,
+      quiz2Marks: perf?.quiz2_marks ?? null,
+      quiz3Marks: perf?.quiz3_marks ?? null,
+      midtermMarks: perf?.midterm_marks ?? null,
+      finalMarks: perf?.final_marks ?? null,
+      previousGpa: perf?.previous_gpa ?? null,
+      attendancePercentage: att?.attendance_percentage ?? null,
+      lecturesAttended: att?.lectures_attended ?? null,
+      totalLectures: att?.total_lectures ?? null,
+      labAttendancePercentage: att?.lab_attendance_percentage ?? null,
+      labsAttended: att?.labs_attended ?? null,
+      totalLabSessions: att?.total_lab_sessions ?? null,
+      studyHoursPerDay: learn?.study_hours_per_day ?? null,
+      selfPracticeHours: learn?.self_practice_hours ?? null,
+      sleepHours: learn?.sleep_hours ?? null,
+      learningStyle: learn?.learning_style ?? null,
+      motivationLevel: learn?.motivation_level ?? null,
+      weakSubject: stu?.weak_subject ?? null,
+      academicRisk: latestPred?.academic_risk ?? stu?.risk_level ?? null,
+      predictedFinalScore: latestPred?.predicted_final_score ?? null,
+      recommendations: recoms.map((r) => ({
+        focus_area: r.focus_area ?? null,
+        recommended_action: r.recommended_action ?? null,
+        priority: r.priority ?? null,
+        reason: r.reason ?? null,
+      })),
+    } as Partial<StudentPerformanceRecord>;
+  };
+
+  try {
+    const primary = await queryWithClient(dbClient);
+    if (primary) return primary;
+    // Fallback to server admin client (still strictly scoped to verified numId)
+    const adminClient = getSupabaseAdminClient();
+    if (adminClient && adminClient !== dbClient) {
+      return await queryWithClient(adminClient);
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 app.post('/api/ai/chat', async (req, res) => {
   const rawQuestion = req.body?.question ?? req.body?.message;
   if (!rawQuestion || typeof rawQuestion !== 'string' || !rawQuestion.trim()) {
@@ -5595,6 +5717,10 @@ app.post('/api/ai/chat', async (req, res) => {
 
   const rawSessionId = typeof req.body?.session_id === 'string' ? req.body.session_id.trim() : '';
   const sessionId = rawSessionId ? rawSessionId.slice(0, 128) : `session-${ragAuth.callerId}-${Date.now()}`;
+  const callerBearerToken =
+    typeof req.headers.authorization === 'string' && req.headers.authorization.startsWith('Bearer ')
+      ? req.headers.authorization.slice(7).trim()
+      : null;
 
   // 4. Construct FastAPI /ask payload using ONLY server-side VIDYA_RAG_API_URL
   const ragApiBaseUrl = resolveRagApiBaseUrl(process.env.VIDYA_RAG_API_URL);
@@ -5611,6 +5737,12 @@ app.post('/api/ai/chat', async (req, res) => {
   const controller = new AbortController();
   const timeoutHandle = setTimeout(() => controller.abort(), 30000);
 
+  const isStudentPerfQuery =
+    ragAuth.role === 'Student' &&
+    ragAuth.studentId !== null &&
+    ragAuth.studentId !== undefined &&
+    isOwnStudentPerformanceQuery(trimmedQuestion, ragAuth.studentId);
+
   try {
     const fastApiHeaders: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -5622,12 +5754,17 @@ app.post('/api/ai/chat', async (req, res) => {
       fastApiHeaders['X-API-Key'] = ragApiKey.trim();
     }
 
-    const fastApiRes = await fetch(`${ragApiBaseUrl}/ask`, {
-      method: 'POST',
-      headers: fastApiHeaders,
-      body: JSON.stringify(fastApiPayload),
-      signal: controller.signal,
-    });
+    const [fastApiRes, supabaseStudentRecord] = await Promise.all([
+      fetch(`${ragApiBaseUrl}/ask`, {
+        method: 'POST',
+        headers: fastApiHeaders,
+        body: JSON.stringify(fastApiPayload),
+        signal: controller.signal,
+      }),
+      isStudentPerfQuery
+        ? fetchAuthorizedStudentPerformanceRecord(ragAuth.studentId!, callerBearerToken)
+        : Promise.resolve(null),
+    ]);
     clearTimeout(timeoutHandle);
 
     const rawBodyText = await fastApiRes.text();
@@ -5663,6 +5800,85 @@ app.post('/api/ai/chat', async (req, res) => {
       return res.status(502).json({
         success: false,
         error: normalized.error || 'The VIDYA RAG backend returned an empty answer.',
+      });
+    }
+
+    // 7b. Strictly database-grounded Student academic performance interpretation:
+    // Guarantees accurate interpretation of attendance (<75% flagged with risk),
+    // distinct academic metrics (never labeling Final Marks as overall average %),
+    // explicit Unavailable labels for missing fields, and pending subject-diagnostic notices.
+    if (isStudentPerfQuery && ragAuth.studentId !== null && ragAuth.studentId !== undefined) {
+      let ragParsedRecord = parseStudentMetricsFromRagResponse(normalized.answer, ragAuth.studentId);
+
+      const hasCoreSupabaseMetrics =
+        supabaseStudentRecord !== null &&
+        (supabaseStudentRecord.attendancePercentage !== null ||
+          supabaseStudentRecord.finalMarks !== null ||
+          supabaseStudentRecord.quizAverage !== null);
+
+      // If initial FastAPI query missed DATA retrieval (e.g., "How am I performing?" -> total_results: 0)
+      // and Supabase did not return core metrics, fetch the student's own ROLE_FILTERED record from FastAPI
+      if (!ragParsedRecord && !hasCoreSupabaseMetrics) {
+        const stuController = new AbortController();
+        const stuTimeout = setTimeout(() => stuController.abort(), 30000);
+        try {
+          const stuRes = await fetch(`${ragApiBaseUrl}/ask`, {
+            method: 'POST',
+            headers: fastApiHeaders,
+            body: JSON.stringify({
+              ...fastApiPayload,
+              session_id: `${sessionId.slice(0, 96)}-metrics-${Date.now()}`,
+              question: STUDENT_RAG_METRICS_RETRIEVAL_PROMPT,
+            }),
+            signal: stuController.signal,
+          });
+          clearTimeout(stuTimeout);
+          if (stuRes.ok) {
+            const stuText = await stuRes.text();
+            try {
+              const stuJson = JSON.parse(stuText);
+              const stuNorm = normalizeFastApiRagResponse(stuJson, sessionId, ragAuth.role);
+              if (stuNorm.ok && stuNorm.answer) {
+                ragParsedRecord = parseStudentMetricsFromRagResponse(stuNorm.answer, ragAuth.studentId);
+              }
+            } catch {
+              // ignore non-JSON
+            }
+          }
+        } catch {
+          clearTimeout(stuTimeout);
+        }
+      }
+
+      const mergedStudentRecord = mergeStudentPerformanceRecords(
+        supabaseStudentRecord,
+        ragParsedRecord,
+        ragAuth.studentId
+      );
+      const groundedAnswer = buildStudentPerformanceInterpretation(mergedStudentRecord, trimmedQuestion);
+
+      return res.json({
+        success: true,
+        reply: groundedAnswer,
+        answer: groundedAnswer,
+        session_id: sessionId,
+        role: 'Student',
+        sources:
+          normalized.sources.length > 0
+            ? normalized.sources
+            : [
+                {
+                  title: 'VIDYA Student Academic & Attendance Records',
+                  subject: `Student ID #${ragAuth.studentId}`,
+                },
+              ],
+        metadata: {
+          ...normalized.metadata,
+          retrievedCount: mergedStudentRecord ? 1 : 0,
+          intent: 'student_academic_performance',
+          grounded: Boolean(mergedStudentRecord),
+        },
+        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       });
     }
 

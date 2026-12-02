@@ -21,12 +21,20 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { getSupabaseConfig, getSupabaseClient, getActiveAuthToken } from '../lib/supabase';
 import { apiUrl, parseApiResponse } from '../lib/apiConfig';
-import { fetchTeacherAssignedCohort } from '../services/vidyaDatabaseService';
+import { fetchTeacherAssignedCohort, fetchStudentLinkedRecords } from '../services/vidyaDatabaseService';
 import {
   classifyVidyaQueryIntent,
   isNoRecordsRagResponse,
   buildGeneralGuidanceRagQuestion,
 } from '../utils/ragIntentUtils';
+import {
+  isOwnStudentPerformanceQuery,
+  parseStudentMetricsFromRagResponse,
+  mergeStudentPerformanceRecords,
+  buildStudentPerformanceInterpretation,
+  STUDENT_RAG_METRICS_RETRIEVAL_PROMPT,
+  type StudentPerformanceRecord,
+} from '../utils/studentPerformanceInterpreter';
 
 export interface ChatSourceCitation {
   title: string;
@@ -280,12 +288,102 @@ export const VidyaChatbot: React.FC = () => {
 
         data = await directRes.json();
 
-        // If a general educational guidance question was misclassified as DATA with 0 records,
-        // retry the live FastAPI RAG backend with a general-guidance prompt (never for DATA queries).
+        // Strictly database-grounded Student academic performance interpretation
         if (
+          resolvedRole === 'Student' &&
+          studentIdNum !== null &&
+          isOwnStudentPerformanceQuery(text, studentIdNum)
+        ) {
+          let linkedRecord: Partial<StudentPerformanceRecord> | null = null;
+          try {
+            const linked = await fetchStudentLinkedRecords(studentIdNum, token || undefined);
+            if (linked && (linked.student || linked.performance || linked.attendance)) {
+              linkedRecord = {
+                studentId: studentIdNum,
+                name: linked.student?.name ?? null,
+                quizAverage: linked.performance?.quiz_average ?? null,
+                quiz1Marks: linked.performance?.quiz1_marks ?? null,
+                quiz2Marks: linked.performance?.quiz2_marks ?? null,
+                quiz3Marks: linked.performance?.quiz3_marks ?? null,
+                midtermMarks: linked.performance?.midterm_marks ?? null,
+                finalMarks: linked.performance?.final_marks ?? null,
+                previousGpa: linked.performance?.previous_gpa ?? null,
+                attendancePercentage: linked.attendance?.attendance_percentage ?? null,
+                lecturesAttended: linked.attendance?.lectures_attended ?? null,
+                totalLectures: linked.attendance?.total_lectures ?? null,
+                labAttendancePercentage: linked.attendance?.lab_attendance_percentage ?? null,
+                labsAttended: linked.attendance?.labs_attended ?? null,
+                totalLabSessions: linked.attendance?.total_lab_sessions ?? null,
+                studyHoursPerDay: linked.learningProfile?.study_hours_per_day ?? null,
+                selfPracticeHours: linked.learningProfile?.self_practice_hours ?? null,
+                sleepHours: linked.learningProfile?.sleep_hours ?? null,
+                learningStyle: linked.learningProfile?.learning_style ?? null,
+                motivationLevel: linked.learningProfile?.motivation_level ?? null,
+                weakSubject: linked.student?.weak_subject ?? null,
+                academicRisk: linked.prediction?.academic_risk ?? linked.student?.risk_level ?? null,
+                predictedFinalScore: linked.prediction?.predicted_final_score ?? null,
+                recommendations: linked.recommendations || [],
+              };
+            }
+          } catch {
+            // Fall back to verified RAG record parsing below
+          }
+
+          let ragParsedRecord = parseStudentMetricsFromRagResponse(
+            data?.answer || data?.reply || '',
+            studentIdNum
+          );
+
+          const hasCoreLinked =
+            linkedRecord !== null &&
+            (linkedRecord.attendancePercentage !== null ||
+              linkedRecord.finalMarks !== null ||
+              linkedRecord.quizAverage !== null);
+
+          if (!ragParsedRecord && !hasCoreLinked) {
+            const stuRes = await fetch(directRagUrl, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                ...directPayload,
+                session_id: `${sessionId.slice(0, 96)}-metrics-${Date.now()}`,
+                question: STUDENT_RAG_METRICS_RETRIEVAL_PROMPT,
+              }),
+            });
+            if (stuRes.ok) {
+              const stuData = await stuRes.json().catch(() => null);
+              if (stuData) {
+                ragParsedRecord = parseStudentMetricsFromRagResponse(
+                  stuData.answer || stuData.reply || '',
+                  studentIdNum
+                );
+              }
+            }
+          }
+
+          const mergedStudentRecord = mergeStudentPerformanceRecords(
+            linkedRecord,
+            ragParsedRecord,
+            studentIdNum
+          );
+          const groundedAnswer = buildStudentPerformanceInterpretation(mergedStudentRecord, text);
+          data = {
+            ...data,
+            answer: groundedAnswer,
+            reply: groundedAnswer,
+            session_id: sessionId,
+            metadata: {
+              ...(data?.metadata || {}),
+              intent: 'student_academic_performance',
+              grounded: Boolean(mergedStudentRecord),
+            },
+          };
+        } else if (
           classifyVidyaQueryIntent(text) === 'GENERAL' &&
           isNoRecordsRagResponse(data, data?.answer || data?.reply)
         ) {
+          // If a general educational guidance question was misclassified as DATA with 0 records,
+          // retry the live FastAPI RAG backend with a general-guidance prompt (never for DATA queries).
           const retryRes = await fetch(directRagUrl, {
             method: 'POST',
             headers,
