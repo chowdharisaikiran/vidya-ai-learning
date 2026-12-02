@@ -16,8 +16,10 @@ import {
 } from './src/utils/ragIntentUtils.ts';
 import {
   isOwnStudentPerformanceQuery,
+  detectStudentQuestionSubIntent,
   parseStudentMetricsFromRagResponse,
   mergeStudentPerformanceRecords,
+  needsRagMetricsBackfill,
   buildStudentPerformanceInterpretation,
   STUDENT_RAG_METRICS_RETRIEVAL_PROMPT,
   type StudentPerformanceRecord,
@@ -59,6 +61,11 @@ const PORT = (() => {
   const portIndex = args.indexOf('--port');
   if (portIndex !== -1 && args[portIndex + 1]) {
     return Number(args[portIndex + 1]);
+  }
+  const portEqArg = args.find((a) => a.startsWith('--port='));
+  if (portEqArg) {
+    const parsed = Number(portEqArg.slice('--port='.length));
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
   }
   if (process.env.APP_PORT) {
     return Number(process.env.APP_PORT);
@@ -5590,19 +5597,21 @@ async function fetchAuthorizedStudentPerformanceRecord(
   if (!Number.isInteger(numId) || numId <= 0) return null;
   const strId = String(numId);
 
-  // Prefer user-scoped Supabase client with verified JWT (enforces RLS natively)
-  let dbClient =
+  // Strictly scoped to the already-verified authenticated student's own studentId (matching /api/student/profile-records)
+  const adminClient = getSupabaseAdminClient();
+  const userScopedClient =
     bearerToken && url && anonKey
       ? createClient(url, anonKey, {
           auth: { persistSession: false, autoRefreshToken: false },
           global: { headers: { Authorization: `Bearer ${bearerToken}` } },
         })
-      : getSupabaseAdminClient();
+      : null;
 
-  if (!dbClient) return null;
+  const primaryClient = adminClient || userScopedClient;
+  if (!primaryClient) return null;
 
   const queryWithClient = async (client: any) => {
-    const [studentRes, perfRes, attRes, learningRes, predRes, recomRes] = await Promise.all([
+    const [studentRes, perfRes, attRes, learningRes, predRes, recomRes, workflowRes] = await Promise.all([
       client.from('students').select('student_id, name, weak_subject, risk_level').eq('student_id', numId).maybeSingle(),
       client
         .from('academic_performance')
@@ -5627,6 +5636,10 @@ async function fetchAuthorizedStudentPerformanceRecord(
         .from('recommendations')
         .select('student_id, focus_area, recommended_action, priority, reason')
         .in('student_id', [strId, numId]),
+      client
+        .from('workflow_rules')
+        .select('workflow_type, threshold_value, is_enabled')
+        .eq('is_enabled', true),
     ]);
 
     const stu: any = studentRes.data;
@@ -5635,6 +5648,7 @@ async function fetchAuthorizedStudentPerformanceRecord(
     const learn: any = learningRes.data;
     const preds: any[] = Array.isArray(predRes.data) ? predRes.data : [];
     const recoms: any[] = Array.isArray(recomRes.data) ? recomRes.data : [];
+    const workflows: any[] = Array.isArray(workflowRes.data) ? workflowRes.data : [];
 
     if (!stu && !perf && !att && !learn && preds.length === 0 && recoms.length === 0) {
       return null;
@@ -5647,6 +5661,15 @@ async function fetchAuthorizedStudentPerformanceRecord(
       return 0;
     });
     const latestPred = preds[0] || null;
+
+    const attendanceRule = workflows.find(
+      (w) =>
+        typeof w?.workflow_type === 'string' &&
+        w.workflow_type.toLowerCase().includes('attendance') &&
+        Number.isFinite(Number(w.threshold_value)) &&
+        Number(w.threshold_value) > 0 &&
+        Number(w.threshold_value) <= 100
+    );
 
     return {
       studentId: numId,
@@ -5672,6 +5695,7 @@ async function fetchAuthorizedStudentPerformanceRecord(
       weakSubject: stu?.weak_subject ?? null,
       academicRisk: latestPred?.academic_risk ?? stu?.risk_level ?? null,
       predictedFinalScore: latestPred?.predicted_final_score ?? null,
+      attendanceThreshold: attendanceRule ? Number(attendanceRule.threshold_value) : 75,
       recommendations: recoms.map((r) => ({
         focus_area: r.focus_area ?? null,
         recommended_action: r.recommended_action ?? null,
@@ -5682,12 +5706,10 @@ async function fetchAuthorizedStudentPerformanceRecord(
   };
 
   try {
-    const primary = await queryWithClient(dbClient);
+    const primary = await queryWithClient(primaryClient);
     if (primary) return primary;
-    // Fallback to server admin client (still strictly scoped to verified numId)
-    const adminClient = getSupabaseAdminClient();
-    if (adminClient && adminClient !== dbClient) {
-      return await queryWithClient(adminClient);
+    if (userScopedClient && userScopedClient !== primaryClient) {
+      return await queryWithClient(userScopedClient);
     }
     return null;
   } catch {
@@ -5810,15 +5832,9 @@ app.post('/api/ai/chat', async (req, res) => {
     if (isStudentPerfQuery && ragAuth.studentId !== null && ragAuth.studentId !== undefined) {
       let ragParsedRecord = parseStudentMetricsFromRagResponse(normalized.answer, ragAuth.studentId);
 
-      const hasCoreSupabaseMetrics =
-        supabaseStudentRecord !== null &&
-        (supabaseStudentRecord.attendancePercentage !== null ||
-          supabaseStudentRecord.finalMarks !== null ||
-          supabaseStudentRecord.quizAverage !== null);
-
-      // If initial FastAPI query missed DATA retrieval (e.g., "How am I performing?" -> total_results: 0)
-      // and Supabase did not return core metrics, fetch the student's own ROLE_FILTERED record from FastAPI
-      if (!ragParsedRecord && !hasCoreSupabaseMetrics) {
+      // If Supabase + initial FastAPI answer did not yet provide core academic/attendance metrics,
+      // fetch the authenticated student's own ROLE_FILTERED record from FastAPI
+      if (needsRagMetricsBackfill(supabaseStudentRecord, ragParsedRecord)) {
         const stuController = new AbortController();
         const stuTimeout = setTimeout(() => stuController.abort(), 30000);
         try {
@@ -5839,7 +5855,8 @@ app.post('/api/ai/chat', async (req, res) => {
               const stuJson = JSON.parse(stuText);
               const stuNorm = normalizeFastApiRagResponse(stuJson, sessionId, ragAuth.role);
               if (stuNorm.ok && stuNorm.answer) {
-                ragParsedRecord = parseStudentMetricsFromRagResponse(stuNorm.answer, ragAuth.studentId);
+                const backfilled = parseStudentMetricsFromRagResponse(stuNorm.answer, ragAuth.studentId);
+                ragParsedRecord = mergeStudentPerformanceRecords(ragParsedRecord, backfilled, ragAuth.studentId);
               }
             } catch {
               // ignore non-JSON
@@ -5855,6 +5872,7 @@ app.post('/api/ai/chat', async (req, res) => {
         ragParsedRecord,
         ragAuth.studentId
       );
+      const subIntent = detectStudentQuestionSubIntent(trimmedQuestion);
       const groundedAnswer = buildStudentPerformanceInterpretation(mergedStudentRecord, trimmedQuestion);
 
       return res.json({
@@ -5875,7 +5893,7 @@ app.post('/api/ai/chat', async (req, res) => {
         metadata: {
           ...normalized.metadata,
           retrievedCount: mergedStudentRecord ? 1 : 0,
-          intent: 'student_academic_performance',
+          intent: `student_${subIntent}`,
           grounded: Boolean(mergedStudentRecord),
         },
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
@@ -7968,10 +7986,13 @@ async function startServer() {
   const distIndexHtml = path.resolve(distPath, 'index.html');
   const hasDist = fs.existsSync(distIndexHtml);
 
-  // Production detection: treat as production in Cloud Run, explicit NODE_ENV=production, or non-development with dist present
+  // Production detection: NEVER force production mode when NODE_ENV === 'development'
+  // (AI Studio dev containers run on Cloud Run with K_SERVICE set and may also have dist/ after a build)
   const isCloudRun = Boolean(process.env.K_SERVICE) || Boolean(process.env.K_REVISION);
   const isExplicitDev = process.env.NODE_ENV === 'development';
-  const isProduction = process.env.NODE_ENV === 'production' || isCloudRun || (!isExplicitDev && hasDist);
+  const isProduction = !isExplicitDev && (process.env.NODE_ENV === 'production' || isCloudRun || hasDist);
+
+  let viteServer: { close: () => Promise<void> } | null = null;
 
   if (isProduction && hasDist) {
     console.log('Serving production static bundle from:', distPath);
@@ -8001,9 +8022,10 @@ async function startServer() {
 
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
     });
+    viteServer = vite;
     app.use(vite.middlewares);
   }
 
@@ -8016,12 +8038,33 @@ async function startServer() {
     seedDefaultRagDocuments().catch((err) => console.warn('Seed RAG documents notice:', err));
   });
 
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    console.error(`HTTP server error on port ${PORT}:`, err);
+    process.exit(1);
+  });
+
+  let isShuttingDown = false;
   const shutdown = (signal: string) => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
     console.log(`${signal} received. Closing HTTP server gracefully...`);
-    server.close(() => {
-      console.log('HTTP server closed.');
+    const forceTimer = setTimeout(() => {
       process.exit(0);
-    });
+    }, 1500);
+    forceTimer.unref();
+
+    Promise.resolve(viteServer?.close())
+      .catch(() => {})
+      .finally(() => {
+        server.close(() => {
+          clearTimeout(forceTimer);
+          console.log('HTTP server closed.');
+          process.exit(0);
+        });
+        if (typeof server.closeAllConnections === 'function') {
+          server.closeAllConnections();
+        }
+      });
   };
 
   process.on('SIGTERM', () => shutdown('SIGTERM'));

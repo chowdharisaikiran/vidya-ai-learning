@@ -29,8 +29,10 @@ import {
 } from '../utils/ragIntentUtils';
 import {
   isOwnStudentPerformanceQuery,
+  detectStudentQuestionSubIntent,
   parseStudentMetricsFromRagResponse,
   mergeStudentPerformanceRecords,
+  needsRagMetricsBackfill,
   buildStudentPerformanceInterpretation,
   STUDENT_RAG_METRICS_RETRIEVAL_PROMPT,
   type StudentPerformanceRecord,
@@ -334,13 +336,7 @@ export const VidyaChatbot: React.FC = () => {
             studentIdNum
           );
 
-          const hasCoreLinked =
-            linkedRecord !== null &&
-            (linkedRecord.attendancePercentage !== null ||
-              linkedRecord.finalMarks !== null ||
-              linkedRecord.quizAverage !== null);
-
-          if (!ragParsedRecord && !hasCoreLinked) {
+          if (needsRagMetricsBackfill(linkedRecord, ragParsedRecord)) {
             const stuRes = await fetch(directRagUrl, {
               method: 'POST',
               headers,
@@ -353,10 +349,11 @@ export const VidyaChatbot: React.FC = () => {
             if (stuRes.ok) {
               const stuData = await stuRes.json().catch(() => null);
               if (stuData) {
-                ragParsedRecord = parseStudentMetricsFromRagResponse(
+                const backfilled = parseStudentMetricsFromRagResponse(
                   stuData.answer || stuData.reply || '',
                   studentIdNum
                 );
+                ragParsedRecord = mergeStudentPerformanceRecords(ragParsedRecord, backfilled, studentIdNum);
               }
             }
           }
@@ -366,6 +363,7 @@ export const VidyaChatbot: React.FC = () => {
             ragParsedRecord,
             studentIdNum
           );
+          const subIntent = detectStudentQuestionSubIntent(text);
           const groundedAnswer = buildStudentPerformanceInterpretation(mergedStudentRecord, text);
           data = {
             ...data,
@@ -374,7 +372,7 @@ export const VidyaChatbot: React.FC = () => {
             session_id: sessionId,
             metadata: {
               ...(data?.metadata || {}),
-              intent: 'student_academic_performance',
+              intent: `student_${subIntent}`,
               grounded: Boolean(mergedStudentRecord),
             },
           };
